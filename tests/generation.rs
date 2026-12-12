@@ -367,3 +367,163 @@ fn commands_registered_through_a_re_export_are_found_by_name() {
     assert!(client.contains("reexported()"), "{client}");
     assert!(!client.contains("other()"), "{client}");
 }
+
+#[test]
+fn field_names_follow_rename_and_rename_all() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        #[serde(rename_all = "camelCase")]
+        pub struct Dto { pub first_name: u16, #[serde(rename = "LAST")] pub last_name: u16, pub r#type: u8 }
+        #[serde(rename_all(serialize = "kebab-case"))]
+        pub struct Kebab { pub some_field: u16 }
+        #[tauri::command]
+        pub fn get() -> (Dto, Kebab) { todo!() }
+        "#,
+    )]);
+    project.build();
+
+    let models = project.read("models.ts");
+    assert!(
+        models.contains(
+            "export interface Dto {\n  LAST: number;\n  firstName: number;\n  type: number;\n}"
+        ),
+        "{models}"
+    );
+    assert!(models.contains("  \"some-field\": number;"), "{models}");
+}
+
+#[test]
+fn fields_are_left_out_or_optional_as_the_json_of_each_way() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        pub struct Out {
+            #[serde(skip)] pub hidden: u16,
+            #[serde(skip_serializing)] pub write_only: u16,
+            #[serde(skip_serializing_if = "Option::is_none")] pub maybe: Option<u16>,
+            #[serde(default)] pub defaulted: u16,
+        }
+        pub struct In {
+            #[serde(skip_deserializing)] pub read_only: u16,
+            #[serde(default)] pub defaulted: u16,
+            pub required: u16,
+        }
+        #[serde(default)]
+        pub struct AllDefault { pub a: u16 }
+        pub struct Both {
+            #[serde(default)] pub defaulted: u16,
+            #[serde(skip_serializing)] pub write_only: u16,
+        }
+        #[tauri::command]
+        pub fn get() -> Out { todo!() }
+        #[tauri::command]
+        pub fn set(input: In, all: AllDefault, both: Both) -> Both { todo!() }
+        "#,
+    )]);
+    project.build();
+
+    let models = project.read("models.ts");
+    for expected in [
+        "export interface Out {\n  defaulted: number;\n  maybe?: number | null;\n}",
+        "export interface In {\n  defaulted?: number;\n  required: number;\n}",
+        "export interface AllDefault {\n  a?: number;\n}",
+        "export interface Both {\n  defaulted: number;\n  write_only?: number;\n}",
+    ] {
+        assert!(models.contains(expected), "{expected} missing in {models}");
+    }
+}
+
+#[test]
+fn enums_follow_their_serde_representation() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        pub struct Inner { pub id: u16 }
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum Plain { FirstOne, #[serde(rename = "two")] Second, #[serde(skip)] Hidden }
+        pub enum External { Unit, New(u16), Pair(u16, String), Named { some_id: u16 } }
+        #[serde(tag = "type", rename_all = "camelCase")]
+        pub enum Internal { Unit, New(Inner), Named { id: u16 } }
+        #[serde(tag = "t", content = "c")]
+        pub enum Adjacent { Unit, New(u16) }
+        #[serde(untagged)]
+        pub enum Untagged { Unit, New(u16), Named { id: u16 } }
+        #[tauri::command]
+        pub fn get() -> (Plain, External, Internal, Adjacent, Untagged) { todo!() }
+        "#,
+    )]);
+    project.build();
+
+    let models = project.read("models.ts");
+    for expected in [
+        "export enum Plain {\n\tFirstOne = \"FIRST_ONE\",\n\tSecond = \"two\",\n}",
+        "export type External =\n  | \"Unit\"\n  | { New: number }\n  | { Pair: [number, string] }\n  | { Named: { some_id: number } };",
+        "export type Internal =\n  | { type: \"unit\" }\n  | ({ type: \"new\" } & Inner)\n  | { type: \"named\"; id: number };",
+        "export type Adjacent =\n  | { t: \"Unit\" }\n  | { t: \"New\"; c: number };",
+        "export type Untagged =\n  | null\n  | number\n  | { id: number };",
+        "export interface Inner",
+    ] {
+        assert!(models.contains(expected), "{expected} missing in {models}");
+    }
+}
+
+#[test]
+fn tuple_newtype_transparent_and_flattened_structs() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        pub struct Id(pub u16);
+        pub struct Pair(pub u16, pub String);
+        #[serde(transparent)]
+        pub struct Wrapper { pub value: String }
+        pub struct Base { pub id: u16 }
+        pub struct Extra { pub note: String }
+        pub struct Child { #[serde(flatten)] pub base: Base, #[serde(flatten)] pub extra: Option<Extra>, pub name: String }
+        #[tauri::command]
+        pub fn get() -> (Id, Pair, Wrapper, Child) { todo!() }
+        "#,
+    )]);
+    project.build();
+
+    let models = project.read("models.ts");
+    for expected in [
+        "export type Id = number;",
+        "export type Pair = [number, string];",
+        "export type Wrapper = string;",
+        "export interface Child extends Base, Partial<Extra> {\n  name: string;\n}",
+        "export interface Base",
+        "export interface Extra",
+    ] {
+        assert!(models.contains(expected), "{expected} missing in {models}");
+    }
+}
+
+#[test]
+fn command_arguments_are_named_as_tauri_reads_them() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        #[tauri::command]
+        pub fn camel(activity_id: u32, limit: u16) {}
+        #[tauri::command(rename_all = "snake_case")]
+        pub fn snake(activity_id: u32) {}
+        "#,
+    )]);
+    project.build();
+
+    let client = project.read("client.ts");
+    assert!(
+        client.contains("camel(activityId: number, limit: number)"),
+        "{client}"
+    );
+    assert!(
+        client.contains("inner_invoke(\"camel\", { activityId, limit })"),
+        "{client}"
+    );
+    assert!(client.contains("snake(activityId: number)"), "{client}");
+    assert!(
+        client.contains("inner_invoke(\"snake\", { activity_id: activityId })"),
+        "{client}"
+    );
+}

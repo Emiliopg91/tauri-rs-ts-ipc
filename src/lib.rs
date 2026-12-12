@@ -2,6 +2,7 @@ pub mod commands;
 pub mod commons;
 pub mod enums;
 pub mod events;
+pub mod serde_attrs;
 pub mod structs;
 
 use std::{
@@ -17,6 +18,7 @@ use crate::{
     commands::CommandDefinition,
     commons::{RsTsVisitor, TsItem, TypeRepr, models_content, qualify, standard_type_assoc},
     events::EventDefinition,
+    serde_attrs::Direction,
 };
 
 /// Generates the bindings of the crate being built into `<project>/src/utils/backend`
@@ -130,8 +132,8 @@ fn find_rs_files(path: &Path, out: &mut Vec<(PathBuf, syn::File)>) {
 struct Generated {
     commands: Vec<CommandDefinition>,
     events: Vec<EventDefinition>,
-    /// Types the frontend uses, sorted by name
-    items: Vec<TsItem>,
+    /// Types the frontend uses, sorted by name, with the way they cross the IPC boundary
+    items: Vec<(TsItem, Direction)>,
     /// Names of the types the client and the listener import from the models
     client_names: Vec<String>,
     listener_names: Vec<String>,
@@ -236,6 +238,8 @@ fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Genera
 
         for mut cmd in std::mem::take(&mut visitor.commands) {
             cmd.deps = deps(cmd.types(), &visitor);
+            cmd.param_deps = deps(cmd.params.iter().map(|(_, ty)| ty), &visitor);
+            cmd.ret_deps = deps(&cmd.ret_type, &visitor);
             cmd.params
                 .iter_mut()
                 .map(|(_, ty)| ty)
@@ -249,14 +253,15 @@ fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Genera
             events.push(event);
         }
         for mut struct_d in std::mem::take(&mut visitor.structs) {
-            struct_d.deps = deps(struct_d.fields.iter().map(|(_, ty)| ty), &visitor);
-            struct_d
-                .fields
-                .iter_mut()
-                .for_each(|(_, ty)| ty.unalias(&visitor.imports));
+            struct_d.deps = deps(struct_d.types(), &visitor);
+            struct_d.unalias(&visitor.imports);
             items.push(TsItem::Struct(struct_d));
         }
-        items.extend(visitor.enums.drain(..).map(TsItem::Enum));
+        for mut enum_d in std::mem::take(&mut visitor.enums) {
+            enum_d.deps = deps(enum_d.types(), &visitor);
+            enum_d.unalias(&visitor.imports);
+            items.push(TsItem::Enum(enum_d));
+        }
         handlers.extend(visitor.handlers.iter().map(|p| visitor.resolve_path(p)));
         registers_handlers |= visitor.registers_handlers;
     }
@@ -269,13 +274,7 @@ fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Genera
     let by_full_name = items
         .iter()
         .enumerate()
-        .map(|(idx, item)| {
-            let full_name = match item {
-                TsItem::Struct(s) => s.full_name(),
-                TsItem::Enum(e) => e.full_name(),
-            };
-            (full_name, idx)
-        })
+        .map(|(idx, item)| (item.full_name(), idx))
         .collect::<HashMap<_, _>>();
     let resolve_all = |paths: &[String]| -> Vec<usize> {
         paths
@@ -304,44 +303,61 @@ fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Genera
     let client_names = names_of(&client_used);
     let listener_names = names_of(&listener_used);
 
-    // Transitive closure: the types used by the types the commands and events use
-    let mut used = client_used
-        .union(&listener_used)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let mut pending = used.iter().copied().collect::<Vec<_>>();
-    while let Some(idx) = pending.pop() {
-        if let TsItem::Struct(s) = &items[idx] {
-            for dep in resolve_all(&s.deps) {
+    // Transitive closure, for each way: the types used by the types the frontend sends (command
+    // parameters) and those it receives (command results and events)
+    let closure = |seeds: BTreeSet<usize>| {
+        let mut used = seeds;
+        let mut pending = used.iter().copied().collect::<Vec<_>>();
+        while let Some(idx) = pending.pop() {
+            for dep in resolve_all(items[idx].deps()) {
                 if used.insert(dep) {
                     pending.push(dep);
                 }
             }
         }
-    }
+        used
+    };
+    let sent = closure(
+        commands
+            .iter()
+            .flat_map(|c| resolve_all(&c.param_deps))
+            .collect(),
+    );
+    let received = closure(
+        commands
+            .iter()
+            .flat_map(|c| resolve_all(&c.ret_deps))
+            .chain(listener_used.iter().copied())
+            .collect(),
+    );
+    let used = sent.union(&received).copied().collect::<BTreeSet<_>>();
 
     for msg in commands
         .iter()
         .flat_map(|c| &c.unsupported)
-        .chain(used.iter().flat_map(|&i| match &items[i] {
-            TsItem::Struct(s) => s.unsupported.as_slice(),
-            TsItem::Enum(_) => &[],
-        }))
+        .chain(used.iter().flat_map(|&i| items[i].unsupported()))
     {
         eprintln!("    WARNING: {msg}, left out");
     }
 
     let mut used_items = used
         .into_iter()
-        .map(|i| items[i].clone())
+        .map(|i| {
+            let dir = Direction::from_uses(sent.contains(&i), received.contains(&i));
+            (items[i].clone(), dir)
+        })
         .collect::<Vec<_>>();
-    used_items.sort_by(|a, b| a.name().cmp(b.name()).then(a.location().cmp(b.location())));
-    if let Some(pair) = used_items.windows(2).find(|w| w[0].name() == w[1].name()) {
+    used_items
+        .sort_by(|(a, _), (b, _)| a.name().cmp(b.name()).then(a.location().cmp(b.location())));
+    if let Some(pair) = used_items
+        .windows(2)
+        .find(|w| w[0].0.name() == w[1].0.name())
+    {
         panic!(
             "Two types named '{}' reach the frontend, from '{}' and '{}': rename one of them",
-            pair[0].name(),
-            pair[0].location(),
-            pair[1].location()
+            pair[0].0.name(),
+            pair[0].0.location(),
+            pair[1].0.location()
         );
     }
 

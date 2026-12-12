@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::commons::{TypeRepr, location};
+use crate::serde_attrs::{RenameRule, command_rename_rule, ts_key};
 
 #[derive(Debug, Clone)]
 pub struct CommandDefinition {
@@ -11,11 +12,17 @@ pub struct CommandDefinition {
     pub location: String,
     pub module: String,
     pub dont_log: bool,
+    /// Case of the argument names Tauri reads
+    pub arg_rule: RenameRule,
     /// Why parameters or the result were left out
     pub unsupported: Vec<String>,
     /// Full paths of the types used by the parameters and the return type, set once the whole
     /// file has been read
     pub deps: Vec<String>,
+    /// Those used by the parameters, which the frontend sends
+    pub param_deps: Vec<String>,
+    /// Those used by the result, which the frontend receives
+    pub ret_deps: Vec<String>,
 }
 
 impl CommandDefinition {
@@ -36,7 +43,7 @@ impl CommandDefinition {
         let pars = self
             .params
             .iter()
-            .map(|(name, ty)| format!("{name}: {}", ty.to_typescript()))
+            .map(|(name, ty)| format!("{}: {}", Self::ts_param(name), ty.to_typescript()))
             .collect::<Vec<String>>()
             .join(", ");
 
@@ -46,7 +53,14 @@ impl CommandDefinition {
             let names = self
                 .params
                 .iter()
-                .map(|(name, _)| name.as_str())
+                .map(|(name, _)| {
+                    let (key, param) = (self.arg_rule.apply_to_field(name), Self::ts_param(name));
+                    if key == param {
+                        param
+                    } else {
+                        format!("{}: {param}", ts_key(&key))
+                    }
+                })
                 .collect::<Vec<_>>();
             format!(", {{ {} }}", names.join(", "))
         };
@@ -66,6 +80,11 @@ impl CommandDefinition {
         res.push_str("}\n");
 
         res
+    }
+
+    /// The TypeScript name of a parameter: camelCase
+    fn ts_param(name: &str) -> String {
+        RenameRule::Camel.apply_to_field(name.strip_prefix("r#").unwrap_or(name))
     }
 
     fn name_to_camelcase(&self) -> String {
@@ -242,7 +261,10 @@ import { invoke, InvokeArgs } from \"@tauri-apps/api/core\";\n\n",
             location: location(base_dir, file),
             module: module.to_string(),
             dont_log: Self::has_dont_log_attr(&fn_def.attrs),
+            arg_rule: command_rename_rule(&fn_def.attrs),
             deps: Vec::new(),
+            param_deps: Vec::new(),
+            ret_deps: Vec::new(),
         })
     }
 }

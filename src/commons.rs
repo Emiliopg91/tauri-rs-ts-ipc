@@ -13,7 +13,7 @@ use syn::{
 
 use crate::{
     commands::CommandDefinition, enums::EnumDefinition, events::EventDefinition,
-    structs::StructDefinition,
+    serde_attrs::Direction, structs::StructDefinition,
 };
 
 /// Local name of each imported item to its full path (`use a::B as C` maps `C` to `a::B`)
@@ -550,19 +550,41 @@ impl TsItem {
         }
     }
 
-    pub fn to_typescript(&self) -> String {
+    pub fn full_name(&self) -> String {
         match self {
-            TsItem::Struct(s) => s.to_typescript(),
-            TsItem::Enum(e) => e.to_typescript(),
+            TsItem::Struct(s) => s.full_name(),
+            TsItem::Enum(e) => e.full_name(),
+        }
+    }
+
+    pub fn deps(&self) -> &[String] {
+        match self {
+            TsItem::Struct(s) => &s.deps,
+            TsItem::Enum(e) => &e.deps,
+        }
+    }
+
+    pub fn unsupported(&self) -> &[String] {
+        match self {
+            TsItem::Struct(s) => &s.unsupported,
+            TsItem::Enum(e) => &e.unsupported,
+        }
+    }
+
+    pub fn to_typescript(&self, dir: Direction) -> String {
+        match self {
+            TsItem::Struct(s) => s.to_typescript(dir),
+            TsItem::Enum(e) => e.to_typescript(dir),
         }
     }
 }
 
-pub fn models_content(items: &[TsItem]) -> String {
+/// The models file: each type as the JSON of the way it crosses the IPC boundary
+pub fn models_content(items: &[(TsItem, Direction)]) -> String {
     let mut content = String::new();
     content.push_str("//Auto generated file, do not edit manually\n\n");
-    for item in items {
-        content.push_str(&item.to_typescript());
+    for (item, dir) in items {
+        content.push_str(&item.to_typescript(*dir));
         content.push_str("\n\n");
     }
     content
