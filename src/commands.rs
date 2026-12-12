@@ -9,6 +9,7 @@ pub struct CommandDefinition {
     /// Parameters in declaration order, those of a supported type
     pub params: Vec<(String, TypeRepr)>,
     pub location: String,
+    pub module: String,
     pub dont_log: bool,
     /// Why parameters or the result were left out
     pub unsupported: Vec<String>,
@@ -18,6 +19,10 @@ pub struct CommandDefinition {
 }
 
 impl CommandDefinition {
+    pub fn full_name(&self) -> String {
+        format!("{}::{}", self.module, self.name)
+    }
+
     pub fn types(&self) -> impl Iterator<Item = &TypeRepr> {
         self.params.iter().map(|(_, ty)| ty).chain(&self.ret_type)
     }
@@ -187,7 +192,12 @@ import { invoke, InvokeArgs } from \"@tauri-apps/api/core\";\n\n",
         }
     }
 
-    pub fn from_item_fn(fn_def: &syn::ItemFn, base_dir: &Path, file: &Path) -> Option<Self> {
+    pub fn from_item_fn(
+        fn_def: &syn::ItemFn,
+        base_dir: &Path,
+        file: &Path,
+        module: &str,
+    ) -> Option<Self> {
         if !Self::has_tauri_command_attr(&fn_def.attrs) {
             return None;
         }
@@ -230,6 +240,7 @@ import { invoke, InvokeArgs } from \"@tauri-apps/api/core\";\n\n",
             params,
             unsupported,
             location: location(base_dir, file),
+            module: module.to_string(),
             dont_log: Self::has_dont_log_attr(&fn_def.attrs),
             deps: Vec::new(),
         })

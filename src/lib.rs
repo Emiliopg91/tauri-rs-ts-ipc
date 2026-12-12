@@ -171,10 +171,63 @@ fn resolve_type(
     }
 }
 
+/// The commands listed in `generate_handler!`: by their full path or else, for a path that
+/// doesn't name a command (a re-export), by their name when only one command has it
+fn registered_commands(
+    commands: Vec<CommandDefinition>,
+    handlers: &[String],
+) -> Vec<CommandDefinition> {
+    let mut registered = vec![false; commands.len()];
+    for handler in handlers {
+        let exact = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.full_name() == *handler)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let matches = if exact.is_empty() {
+            let name = handler.rsplit("::").next().unwrap_or(handler);
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.name == name)
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            exact
+        };
+        match matches.as_slice() {
+            [idx] => registered[*idx] = true,
+            [] => eprintln!(
+                "    WARNING: `{handler}` is registered in `generate_handler!`, but no command was found for it"
+            ),
+            _ => eprintln!(
+                "    WARNING: `{handler}` is registered in `generate_handler!`, but several commands match it, left out"
+            ),
+        }
+    }
+
+    commands
+        .into_iter()
+        .zip(registered)
+        .filter_map(|(cmd, registered)| {
+            if !registered {
+                println!(
+                    "    `{}` ({}) isn't registered in `generate_handler!`, left out",
+                    cmd.name, cmd.location
+                );
+            }
+            registered.then_some(cmd)
+        })
+        .collect()
+}
+
 fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Generated {
     let mut commands = Vec::new();
     let mut events = Vec::new();
     let mut items = Vec::new();
+    let mut handlers = Vec::new();
+    let mut registers_handlers = false;
 
     println!("  Inspecting source code...");
     for (path, syn_file) in files {
@@ -204,6 +257,13 @@ fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Genera
             items.push(TsItem::Struct(struct_d));
         }
         items.extend(visitor.enums.drain(..).map(TsItem::Enum));
+        handlers.extend(visitor.handlers.iter().map(|p| visitor.resolve_path(p)));
+        registers_handlers |= visitor.registers_handlers;
+    }
+
+    // Without `generate_handler!` in the sources, every command is kept
+    if registers_handlers {
+        commands = registered_commands(commands, &handlers);
     }
 
     let by_full_name = items

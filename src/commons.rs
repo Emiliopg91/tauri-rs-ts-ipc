@@ -246,6 +246,10 @@ pub struct RsTsVisitor {
     pub commands: Vec<CommandDefinition>,
     pub structs: Vec<StructDefinition>,
     pub enums: Vec<EnumDefinition>,
+    /// Paths of the commands listed in `generate_handler!`, as written
+    pub handlers: Vec<Vec<String>>,
+    /// Whether the file calls `generate_handler!`
+    pub registers_handlers: bool,
 }
 
 impl RsTsVisitor {
@@ -266,6 +270,8 @@ impl RsTsVisitor {
             enums: Vec::new(),
             imports: Imports::new(),
             use_prefix: Vec::new(),
+            handlers: Vec::new(),
+            registers_handlers: false,
         }
     }
 
@@ -349,6 +355,41 @@ impl RsTsVisitor {
             .join("::")
     }
 
+    /// Full path of a path written in this file, once all its imports are known: `crate::`,
+    /// `self::` and `super::` paths, those starting with an imported name, or else an item or
+    /// module of this module
+    pub fn resolve_path(&self, segments: &[String]) -> String {
+        let mut module = self
+            .module
+            .split("::")
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut rest = segments.iter().cloned().peekable();
+        match rest.peek().map(String::as_str) {
+            Some("crate") => module.clear(),
+            Some("self") => {
+                rest.next();
+            }
+            Some("super") => {
+                while rest.next_if(|s| s == "super").is_some() {
+                    module.pop();
+                }
+            }
+            Some(first) => {
+                if let Some(full) = self.imports.get(first) {
+                    module = full.split("::").map(str::to_string).collect();
+                    rest.next();
+                }
+            }
+            None => {}
+        }
+        module
+            .into_iter()
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
     /// Visits a function with its own variables: those of another function never leak into it
     fn in_fn_scope(&mut self, visit: impl FnOnce(&mut Self)) {
         let vars = std::mem::take(&mut self.vars);
@@ -379,8 +420,39 @@ impl<'ast> Visit<'ast> for RsTsVisitor {
         ));
     }
 
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "generate_handler")
+        {
+            self.registers_handlers = true;
+            let paths = mac
+                .parse_body_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "Failed to read `generate_handler!` at {}:{}: {e}",
+                        self.file.display(),
+                        line_of(mac)
+                    )
+                });
+            self.handlers.extend(paths.iter().map(|path| {
+                path.segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+
     fn visit_item_fn(&mut self, fn_def: &'ast ItemFn) {
-        if let Some(cmd) = CommandDefinition::from_item_fn(fn_def, &self.base_dir, &self.file) {
+        if let Some(cmd) =
+            CommandDefinition::from_item_fn(fn_def, &self.base_dir, &self.file, &self.module)
+        {
             self.commands.push(cmd);
         }
         self.in_fn_scope(|this| syn::visit::visit_item_fn(this, fn_def));

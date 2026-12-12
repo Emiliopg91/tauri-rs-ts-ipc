@@ -307,3 +307,63 @@ fn unchanged_files_are_not_written_again() {
         ["models.ts", "client.ts", "listener.ts"].map(modified)
     );
 }
+
+#[test]
+fn only_registered_commands_and_their_types_are_generated() {
+    let project = Project::new(&[
+        (
+            "logic/commands.rs",
+            "
+            pub struct Used { pub id: u16 }
+            pub struct Unused { pub id: u16 }
+            #[tauri::command]
+            pub fn imported() -> Used { todo!() }
+            #[tauri::command]
+            pub fn by_path() {}
+            #[tauri::command]
+            pub fn forgotten() -> Unused { todo!() }
+            ",
+        ),
+        (
+            "lib.rs",
+            "
+            use crate::logic::commands::imported;
+            pub fn run() {
+                tauri::Builder::default().invoke_handler(tauri::generate_handler![
+                    imported,
+                    logic::commands::by_path,
+                ]);
+            }
+            ",
+        ),
+    ]);
+    project.build();
+
+    let client = project.read("client.ts");
+    assert!(client.contains("imported(): Promise<Used>"), "{client}");
+    assert!(client.contains("byPath(): Promise<void>"), "{client}");
+    assert!(!client.contains("forgotten"), "{client}");
+    let models = project.read("models.ts");
+    assert!(models.contains("interface Used"), "{models}");
+    assert!(!models.contains("Unused"), "{models}");
+}
+
+#[test]
+fn commands_registered_through_a_re_export_are_found_by_name() {
+    let project = Project::new(&[
+        (
+            "logic/commands.rs",
+            "#[tauri::command]\npub fn reexported() {}\n#[tauri::command]\npub fn other() {}",
+        ),
+        ("logic/mod.rs", "pub mod commands;\npub use commands::*;"),
+        (
+            "lib.rs",
+            "pub fn run() { tauri::Builder::default().invoke_handler(tauri::generate_handler![logic::reexported]); }",
+        ),
+    ]);
+    project.build();
+
+    let client = project.read("client.ts");
+    assert!(client.contains("reexported()"), "{client}");
+    assert!(!client.contains("other()"), "{client}");
+}
