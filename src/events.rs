@@ -1,38 +1,25 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 
 use quote::ToTokens;
 use syn::ExprMethodCall;
 
-use crate::commons::{TypeRepr, standard_type_assoc};
+use crate::commons::{TypeRepr, line_of};
 
 #[derive(Debug, Clone)]
 pub struct EventDefinition {
     pub name: String,
     pub ty: TypeRepr,
+    /// Where it is emitted, for error messages
     pub file: PathBuf,
-    pub syn_file: syn::File,
-    pub imports: HashSet<String>,
+    pub line: usize,
+    /// Full paths of the types used by the payload, set once the whole file has been read
+    pub deps: Vec<String>,
 }
 
 impl EventDefinition {
-    pub fn get_inner_leafs(&self) -> Vec<String> {
-        let mut res = Vec::new();
-        for ty in self.ty.inner_leaf_types() {
-            let path = self
-                .imports
-                .iter()
-                .find(|i| i.ends_with(&ty))
-                .unwrap_or(&ty);
-            res.push(path.clone());
-        }
-
-        res
-    }
-
     fn to_typescript(&self) -> String {
         let mut res = String::new();
         match self.ty {
@@ -70,8 +57,7 @@ impl EventDefinition {
     fn name_to_pascalcase(&self) -> String {
         let mut res = String::new();
         let mut upper = true;
-        let chars = self.name.chars();
-        for c in chars {
+        for c in self.name.chars() {
             if c == '_' {
                 upper = true;
             } else {
@@ -83,37 +69,11 @@ impl EventDefinition {
                 upper = false;
             }
         }
-
         res
     }
 
-    pub fn generate_file<T>(file: T, events: &Vec<EventDefinition>)
-    where
-        T: AsRef<Path>,
-    {
-        if fs::exists(&file).unwrap() {
-            fs::remove_file(&file).unwrap();
-        }
-
-        let mut struct_names = HashSet::new();
-        for event in events {
-            for ty in event.get_inner_leafs() {
-                if let Some(name) = ty.split("::").last()
-                    && standard_type_assoc(name).is_none()
-                {
-                    struct_names.insert(name.to_string());
-                }
-            }
-        }
-        let mut struct_names = struct_names.iter().cloned().collect::<Vec<_>>();
-        struct_names.sort();
-        let struct_names = struct_names
-            .iter()
-            .filter(|t| *t != "string" && *t != "number" && *t != "boolean")
-            .to_owned()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+    pub fn file_content(events: &[EventDefinition], model_names: &[String]) -> String {
+        let struct_names = model_names.join(", ");
 
         let mut content = String::new();
         content.push_str(
@@ -130,7 +90,7 @@ import { listen } from \"@tauri-apps/api/event\";\n\n",
         for event in events {
             content.push_str(&format!(
                 "\t{}",
-                &event.to_typescript().replace("\n", "\n\t")
+                event.to_typescript().replace("\n", "\n\t")
             ));
             content.push_str("\n\n");
         }
@@ -161,77 +121,70 @@ import { listen } from \"@tauri-apps/api/event\";\n\n",
   }\n",
         );
         content.push('}');
-
-        fs::write(&file, content).unwrap();
+        content
     }
 
+    /// An event emitted through an app handle: `emit(name, payload)`,
+    /// `emit_to(target, name, payload)`, `emit_str(name, json)` or
+    /// `emit_str_to(target, name, json)`. The payload must be `()` or a variable declared with its
+    /// type, the only way to know it without type inference.
     pub fn from_expr_method_call(
         node: &ExprMethodCall,
         app_handle_vars: &HashSet<String>,
         vars: &HashMap<String, TypeRepr>,
-        imports: &HashSet<String>,
-        file: &PathBuf,
-        syn_file: &syn::File,
+        file: &Path,
     ) -> Option<Self> {
-        if node.method.to_string().starts_with("emit") {
-            let receiver = node.receiver.to_token_stream().to_string();
-            if app_handle_vars.contains(&receiver) {
-                let args: Vec<String> = node
-                    .args
-                    .iter()
-                    .map(|arg| arg.to_token_stream().to_string().replace("\"", ""))
-                    .collect();
-
-                match node.method.to_string().as_str() {
-                    "emit" => {
-                        let ty = if args.get(1).unwrap().to_string() == "()" {
-                            TypeRepr::Void
-                        } else {
-                            vars[args.get(1).unwrap()].clone()
-                        };
-                        Some(EventDefinition {
-                            name: args.first().unwrap().replace('"', ""),
-                            ty,
-                            file: file.clone(),
-                            syn_file: syn_file.clone(),
-                            imports: imports.clone(),
-                        })
-                    }
-                    "emit_to" => {
-                        let ty = if args.get(2).unwrap().to_string() == "()" {
-                            TypeRepr::Void
-                        } else {
-                            vars[args.get(1).unwrap()].clone()
-                        };
-                        Some(EventDefinition {
-                            name: args.get(1).unwrap().replace('"', ""),
-                            ty,
-                            file: file.clone(),
-                            syn_file: syn_file.clone(),
-                            imports: imports.clone(),
-                        })
-                    }
-                    "emit_str" => Some(EventDefinition {
-                        name: args.first().unwrap().replace('"', ""),
-                        ty: TypeRepr::Simple("".to_string(), "String".to_string()),
-                        file: file.clone(),
-                        syn_file: syn_file.clone(),
-                        imports: imports.clone(),
-                    }),
-                    "emit_str_to" => Some(EventDefinition {
-                        name: args.get(1).unwrap().replace('"', ""),
-                        ty: TypeRepr::Simple("".to_string(), "String".to_string()),
-                        file: file.clone(),
-                        syn_file: syn_file.clone(),
-                        imports: imports.clone(),
-                    }),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        let method = node.method.to_string();
+        let (name_idx, payload_idx) = match method.as_str() {
+            "emit" => (0, Some(1)),
+            "emit_to" => (1, Some(2)),
+            "emit_str" => (0, None),
+            "emit_str_to" => (1, None),
+            _ => return None,
+        };
+        if !app_handle_vars.contains(&node.receiver.to_token_stream().to_string()) {
+            return None;
         }
+
+        let line = line_of(node);
+        let where_ = || format!("`{method}` at {}:{line}", file.display());
+        let args = node.args.iter().collect::<Vec<_>>();
+        let name = match args.get(name_idx) {
+            Some(syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            })) => s.value(),
+            _ => panic!("{}: the event name must be a string literal", where_()),
+        };
+
+        let ty = match payload_idx {
+            None => TypeRepr::Simple("String".to_string()),
+            Some(idx) => {
+                let payload = args
+                    .get(idx)
+                    .unwrap_or_else(|| panic!("{}: missing payload", where_()))
+                    .to_token_stream()
+                    .to_string();
+                if payload == "()" {
+                    TypeRepr::Void
+                } else {
+                    vars.get(&payload).cloned().unwrap_or_else(|| {
+                        panic!(
+                            "{}: the payload of event '{name}' must be `()` or a variable \
+                             declared with its type (`let {payload}: T = ...;`)",
+                            where_()
+                        )
+                    })
+                }
+            }
+        };
+
+        Some(EventDefinition {
+            name,
+            ty,
+            file: file.to_path_buf(),
+            line,
+            deps: Vec::new(),
+        })
     }
 }

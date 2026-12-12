@@ -1,19 +1,23 @@
 use std::{
-    any::Any,
     collections::{HashMap, HashSet},
     fmt::Debug,
     fs,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
 };
 
 use quote::ToTokens;
-use syn::{ExprClosure, ExprMethodCall, FnArg, Local, Pat, PatType, Type, visit::Visit};
+use syn::{
+    ExprClosure, ExprMethodCall, FnArg, ImplItemFn, ItemFn, Local, Pat, PatType, Type,
+    spanned::Spanned, visit::Visit,
+};
 
 use crate::{
     commands::CommandDefinition, enums::EnumDefinition, events::EventDefinition,
     structs::StructDefinition,
 };
+
+/// Local name of each imported item to its full path (`use a::B as C` maps `C` to `a::B`)
+pub type Imports = HashMap<String, String>;
 
 pub fn standard_type_assoc(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -29,148 +33,181 @@ pub fn standard_type_assoc(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Full path of a type used in `module`, by its bare name: the import that brings it in, or else
+/// the module itself (a type declared there, or reached through a glob or a re-export, which
+/// `resolve_type` then finds by name)
+pub fn qualify(imports: &Imports, module: &str, name: &str) -> String {
+    imports
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| format!("{module}::{name}"))
+}
+
+/// Where a definition comes from, relative to the project: `From src-tauri/src/x.rs`. No line, so
+/// the generated files don't change when code above the definition moves.
+pub fn location(base_dir: &Path, file: &Path) -> String {
+    let project_dir = base_dir.parent().and_then(Path::parent).unwrap_or(base_dir);
+    format!(
+        "From {}",
+        file.strip_prefix(project_dir).unwrap_or(file).display()
+    )
+}
+
+/// Module path of a source file under `base_dir`: `a/b.rs` and `a/b/mod.rs` are `crate::a::b`,
+/// `lib.rs` and `main.rs` the crate root
+pub fn module_path(base_dir: &Path, file: &Path) -> String {
+    let rel = file
+        .strip_prefix(base_dir)
+        .unwrap_or(file)
+        .with_extension("");
+    let mut segments = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if segments.last().is_some_and(|s| s == "mod")
+        || (segments.len() == 1 && (segments[0] == "lib" || segments[0] == "main"))
+    {
+        segments.pop();
+    }
+    std::iter::once("crate".to_string())
+        .chain(segments)
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenericWrapper {
     Vec,
     Map,
-    Set,
     Option,
     Result,
     Tuple,
 }
 
-static NOT_SUPPORTED_TYPES: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(["PhantomData"].into_iter().map(String::from).collect()));
-
 #[derive(Debug, Clone)]
 pub enum TypeRepr {
-    Simple(String, String),
+    Simple(String),
     Generic {
         wrapper: GenericWrapper,
+        /// `None` for an unsupported type argument
         types: Vec<Option<TypeRepr>>,
     },
     Void,
 }
 
 impl TypeRepr {
-    pub fn from_syn_type(crate_name: &str, ty: &syn::Type) -> Option<TypeRepr> {
+    /// The representation of a type, `None` if it isn't supported
+    pub fn from_syn_type(ty: &syn::Type) -> Option<TypeRepr> {
         match ty {
-            syn::Type::Reference(r) => TypeRepr::from_syn_type(crate_name, &r.elem),
-            syn::Type::Paren(p) => TypeRepr::from_syn_type(crate_name, &p.elem),
-            syn::Type::Group(g) => TypeRepr::from_syn_type(crate_name, &g.elem),
-            syn::Type::Tuple(t) => {
-                if t.elems.len() == 0 {
-                    Some(TypeRepr::Simple(crate_name.to_string(), "()".to_string()))
-                } else {
-                    let mut types = Vec::new();
-                    for elem in &t.elems {
-                        types.push(TypeRepr::from_syn_type(crate_name, &elem));
-                    }
-
-                    Some(TypeRepr::Generic {
-                        wrapper: GenericWrapper::Tuple,
-                        types,
-                    })
-                }
-            }
+            syn::Type::Reference(r) => TypeRepr::from_syn_type(&r.elem),
+            syn::Type::Paren(p) => TypeRepr::from_syn_type(&p.elem),
+            syn::Type::Group(g) => TypeRepr::from_syn_type(&g.elem),
+            syn::Type::Tuple(t) if t.elems.is_empty() => Some(TypeRepr::Simple("()".to_string())),
+            syn::Type::Tuple(t) => Some(TypeRepr::Generic {
+                wrapper: GenericWrapper::Tuple,
+                types: t.elems.iter().map(TypeRepr::from_syn_type).collect(),
+            }),
             syn::Type::Path(type_path) => {
-                let segment = type_path
-                    .path
-                    .segments
-                    .last()
-                    .expect("type path with no segments");
+                let segment = type_path.path.segments.last()?;
                 let ident = segment.ident.to_string();
+                let syn::PathArguments::AngleBracketed(angle) = &segment.arguments else {
+                    return Some(TypeRepr::Simple(ident));
+                };
 
-                match &segment.arguments {
-                    syn::PathArguments::AngleBracketed(angle) => {
-                        let inner_types: Vec<Option<TypeRepr>> = angle
-                            .args
-                            .iter()
-                            .filter_map(|arg| match arg {
-                                syn::GenericArgument::Type(t) => {
-                                    Some(TypeRepr::from_syn_type(crate_name, t))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-
-                        let wrapper = if ident == "Vec" {
-                            Some(GenericWrapper::Vec)
-                        } else if ident.ends_with("Set") {
-                            Some(GenericWrapper::Map)
-                        } else if ident.ends_with("Map") {
-                            Some(GenericWrapper::Map)
-                        } else if ident == "Option" {
-                            Some(GenericWrapper::Option)
-                        } else if ident == "Result" {
-                            Some(GenericWrapper::Result)
-                        } else {
-                            None
-                        };
-
-                        match wrapper {
-                            Some(w) if !inner_types.is_empty() => Some(TypeRepr::Generic {
-                                wrapper: w,
-                                types: inner_types,
-                            }),
-                            _ => {
-                                if NOT_SUPPORTED_TYPES.lock().unwrap().insert(ident.clone()) {
-                                    eprintln!("    ERROR: Generic type `{ident}` not supported");
-                                }
-                                None
-                            }
-                        }
-                    }
-                    _ => Some(TypeRepr::Simple(crate_name.to_string(), ident)),
-                }
+                // Serde writes sets as arrays
+                let wrapper = if ident == "Vec" || ident == "VecDeque" || ident.ends_with("Set") {
+                    GenericWrapper::Vec
+                } else if ident.ends_with("Map") {
+                    GenericWrapper::Map
+                } else if ident == "Option" {
+                    GenericWrapper::Option
+                } else if ident == "Result" {
+                    GenericWrapper::Result
+                } else {
+                    return None;
+                };
+                let types = angle
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::GenericArgument::Type(t) => Some(TypeRepr::from_syn_type(t)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (!types.is_empty()).then_some(TypeRepr::Generic { wrapper, types })
             }
-            syn::Type::Infer(_) => None,
-            other => {
-                if NOT_SUPPORTED_TYPES
-                    .lock()
-                    .unwrap()
-                    .insert(other.to_token_stream().to_string())
+            _ => None,
+        }
+    }
+
+    /// Replaces the names of types imported under an alias (`use a::B as C`) by their real names,
+    /// those the models file declares
+    pub fn unalias(&mut self, imports: &Imports) {
+        match self {
+            TypeRepr::Simple(name) => {
+                if let Some(real) = imports
+                    .get(name.as_str())
+                    .and_then(|p| p.rsplit("::").next())
                 {
-                    eprintln!("    ERROR: Type `{:?}` not supported", other);
+                    *name = real.to_string();
                 }
-                None
             }
+            TypeRepr::Generic { types, .. } => {
+                types.iter_mut().flatten().for_each(|t| t.unalias(imports));
+            }
+            TypeRepr::Void => {}
+        }
+    }
+
+    /// Whether every type it contains is supported
+    pub fn is_complete(&self) -> bool {
+        match self {
+            TypeRepr::Generic { types, .. } => types
+                .iter()
+                .all(|t| t.as_ref().is_some_and(TypeRepr::is_complete)),
+            _ => true,
+        }
+    }
+
+    /// The representation of a type the frontend uses, or the message reporting it unsupported
+    pub fn for_frontend(what: &str, ty: &syn::Type) -> Result<TypeRepr, String> {
+        match TypeRepr::from_syn_type(ty) {
+            Some(repr) if repr.is_complete() => Ok(repr),
+            _ => Err(format!(
+                "{what} has the unsupported type `{}`",
+                ty.to_token_stream()
+            )),
         }
     }
 
     pub fn to_typescript(&self) -> String {
         match self {
-            TypeRepr::Simple(_, s) => standard_type_assoc(s)
+            TypeRepr::Simple(s) => standard_type_assoc(s)
                 .map(|ts| ts.to_string())
                 .unwrap_or_else(|| s.clone()),
             TypeRepr::Generic { wrapper, types } => {
                 let types = types
                     .iter()
-                    .filter_map(|x| x.clone())
-                    .collect::<Vec<TypeRepr>>();
-                let mut first = types[0].to_typescript();
+                    .flatten()
+                    .map(TypeRepr::to_typescript)
+                    .collect::<Vec<_>>();
+                let first = types.first().cloned().unwrap_or_else(|| "unknown".into());
                 match wrapper {
                     GenericWrapper::Vec => {
-                        first = if first.contains("|") {
-                            format!("({})", first)
+                        if first.contains('|') {
+                            format!("({first})[]")
                         } else {
-                            first
-                        };
-                        format!("{first}[]")
+                            format!("{first}[]")
+                        }
                     }
-                    GenericWrapper::Set => format!("Set<{first}>"),
+                    // Option<Option<T>> is still a single null in JSON
+                    GenericWrapper::Option if first.ends_with(" | null") => first,
                     GenericWrapper::Option => format!("{first} | null"),
                     GenericWrapper::Map => {
-                        let second = types[1].to_typescript();
+                        let second = types.get(1).cloned().unwrap_or_else(|| "unknown".into());
                         format!("Record<{first}, {second}>")
                     }
-                    GenericWrapper::Tuple => {
-                        let types = types
-                            .iter()
-                            .map(|t| t.to_typescript())
-                            .collect::<Vec<String>>();
-                        format!("[{}]", types.join(", "))
-                    }
+                    GenericWrapper::Tuple => format!("[{}]", types.join(", ")),
                     GenericWrapper::Result => first,
                 }
             }
@@ -180,31 +217,30 @@ impl TypeRepr {
 
     pub fn inner_leaf_types(&self) -> Vec<String> {
         match self {
-            TypeRepr::Simple(_, s) => vec![s.clone()],
-            TypeRepr::Generic { types, .. } => {
-                let types = types
-                    .iter()
-                    .filter_map(|x| x.clone())
-                    .collect::<Vec<TypeRepr>>();
-                types.iter().flat_map(|t| t.inner_leaf_types()).collect()
-            }
+            TypeRepr::Simple(s) => vec![s.clone()],
+            TypeRepr::Generic { types, .. } => types
+                .iter()
+                .flatten()
+                .flat_map(TypeRepr::inner_leaf_types)
+                .collect(),
             TypeRepr::Void => vec![],
         }
     }
 }
 
 pub struct RsTsVisitor {
+    /// Variables of the function being visited holding an `AppHandle`/`App`
     app_handle_vars: HashSet<String>,
+    /// Variables of the function being visited with an explicit type
     vars: HashMap<String, TypeRepr>,
 
-    crate_name: String,
+    pub module: String,
 
     file: PathBuf,
-    syn_file: syn::File,
     base_dir: PathBuf,
 
-    imports: HashSet<String>,
-    crate_hier: String,
+    pub imports: Imports,
+    use_prefix: Vec<String>,
 
     pub events: Vec<EventDefinition>,
     pub commands: Vec<CommandDefinition>,
@@ -213,44 +249,23 @@ pub struct RsTsVisitor {
 }
 
 impl RsTsVisitor {
-    pub fn new<F, B>(file: &(F, syn::File), base_dir: B) -> Self
+    pub fn new<F, B>(file: F, base_dir: B) -> Self
     where
         B: AsRef<Path>,
         F: AsRef<Path>,
     {
-        let mut crate_name = PathBuf::from({
-            file.0
-                .as_ref()
-                .display()
-                .to_string()
-                .replace(&base_dir.as_ref().display().to_string(), "")
-        })
-        .display()
-        .to_string()
-        .replace(&base_dir.as_ref().display().to_string(), "")
-        .replace("/", "::");
-        crate_name = crate_name[0..crate_name.len() - 3].to_string();
-        if crate_name.ends_with("mod") {
-            crate_name = crate_name[0..crate_name.len() - 5].to_string();
-        }
-        if crate_name.starts_with("::") {
-            crate_name = crate_name[2..crate_name.len()].to_string();
-        }
-        crate_name = format!("crate::{}", crate_name);
-
         Self {
-            crate_name,
+            module: module_path(base_dir.as_ref(), file.as_ref()),
             app_handle_vars: HashSet::new(),
             vars: HashMap::new(),
             events: Vec::new(),
             base_dir: base_dir.as_ref().to_path_buf(),
-            file: file.0.as_ref().to_path_buf(),
-            syn_file: file.1.clone(),
+            file: file.as_ref().to_path_buf(),
             commands: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
-            imports: HashSet::new(),
-            crate_hier: String::new(),
+            imports: Imports::new(),
+            use_prefix: Vec::new(),
         }
     }
 
@@ -261,49 +276,96 @@ impl RsTsVisitor {
         }
     }
 
+    /// `AppHandle`, `App` or a reference to them, by the last segment of the type path
     fn is_app_type(ty: &syn::Type) -> bool {
-        ty.to_token_stream().to_string().contains("AppHandle")
-            || ty.to_token_stream().to_string().contains("App")
-    }
-
-    fn type_as_path_string(ty: &Type) -> Option<String> {
         match ty {
-            Type::Path(type_path) => {
-                let s = type_path
-                    .path
-                    .segments
-                    .iter()
-                    .map(|seg| seg.ident.to_string())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                Some(s)
-            }
-            _ => None,
+            Type::Reference(r) => Self::is_app_type(&r.elem),
+            Type::Paren(p) => Self::is_app_type(&p.elem),
+            Type::Group(g) => Self::is_app_type(&g.elem),
+            Type::Path(p) => p
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "AppHandle" || s.ident == "App"),
+            _ => false,
         }
     }
 
-    fn get_type_repr(&self, ty_orig: &Type) -> Option<TypeRepr> {
-        if let Some(ty_str) = Self::type_as_path_string(ty_orig) {
-            if let Some(std) = standard_type_assoc(ty_str.split("::").last().unwrap()) {
-                Some(TypeRepr::Simple("".to_string(), std.to_string()))
-            } else {
-                TypeRepr::from_syn_type("", ty_orig)
-            }
-        } else {
-            None
+    /// An expression yielding an app handle already tracked: `app`, `&app`, `app.clone()`
+    fn is_app_expr(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Path(p) => p
+                .path
+                .get_ident()
+                .is_some_and(|i| self.app_handle_vars.contains(&i.to_string())),
+            syn::Expr::Reference(r) => self.is_app_expr(&r.expr),
+            syn::Expr::Paren(p) => self.is_app_expr(&p.expr),
+            syn::Expr::MethodCall(m) if m.method == "clone" => self.is_app_expr(&m.receiver),
+            _ => false,
         }
+    }
+
+    fn track_typed_var(&mut self, pat: &Pat, ty: &Type) {
+        if let Some(name) = Self::extract_pat_ident(pat) {
+            if Self::is_app_type(ty) {
+                self.app_handle_vars.insert(name);
+            } else if let Some(ty) = Self::get_type_repr(ty) {
+                self.vars.insert(name, ty);
+            }
+        }
+    }
+
+    fn get_type_repr(ty: &Type) -> Option<TypeRepr> {
+        let Type::Path(type_path) = ty else {
+            return None;
+        };
+        let last = type_path.path.segments.last()?.ident.to_string();
+        match standard_type_assoc(&last) {
+            Some(_) => Some(TypeRepr::Simple(last)),
+            None => TypeRepr::from_syn_type(ty),
+        }
+    }
+
+    /// Full path of a `use` leaf, with `self` and `super` replaced by the module they name
+    fn absolute_use_path(&self, leaf: &str) -> String {
+        let mut module = self.module.split("::").collect::<Vec<_>>();
+        let mut rest = self.use_prefix.iter().map(String::as_str).peekable();
+        match rest.peek() {
+            Some(&"self") => {
+                rest.next();
+            }
+            Some(&"super") => {
+                while rest.next_if_eq(&"super").is_some() {
+                    module.pop();
+                }
+            }
+            _ => module.clear(),
+        }
+        module
+            .into_iter()
+            .chain(rest)
+            .chain(std::iter::once(leaf))
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    /// Visits a function with its own variables: those of another function never leak into it
+    fn in_fn_scope(&mut self, visit: impl FnOnce(&mut Self)) {
+        let vars = std::mem::take(&mut self.vars);
+        let app_handle_vars = std::mem::take(&mut self.app_handle_vars);
+        visit(self);
+        self.vars = vars;
+        self.app_handle_vars = app_handle_vars;
     }
 }
 
 impl<'ast> Visit<'ast> for RsTsVisitor {
     fn visit_item_enum(&mut self, item_enum: &'ast syn::ItemEnum) {
-        self.enums.push(EnumDefinition::from_item_struct(
+        self.enums.push(EnumDefinition::from_item_enum(
             item_enum,
             &self.base_dir,
             &self.file,
-            &self.syn_file,
-            &self.crate_name,
-            &self.imports,
+            &self.module,
         ));
         syn::visit::visit_item_enum(self, item_enum);
     }
@@ -313,23 +375,19 @@ impl<'ast> Visit<'ast> for RsTsVisitor {
             struct_def,
             &self.base_dir,
             &self.file,
-            &self.syn_file,
-            &self.crate_name,
-            &self.imports,
+            &self.module,
         ));
     }
 
-    fn visit_item_fn(&mut self, fn_def: &'ast syn::ItemFn) {
-        if let Some(cmd) = CommandDefinition::from_item_fn(
-            fn_def,
-            &self.imports,
-            &self.base_dir,
-            &self.file,
-            &self.syn_file,
-        ) {
+    fn visit_item_fn(&mut self, fn_def: &'ast ItemFn) {
+        if let Some(cmd) = CommandDefinition::from_item_fn(fn_def, &self.base_dir, &self.file) {
             self.commands.push(cmd);
         }
-        syn::visit::visit_item_fn(self, fn_def);
+        self.in_fn_scope(|this| syn::visit::visit_item_fn(this, fn_def));
+    }
+
+    fn visit_impl_item_fn(&mut self, fn_def: &'ast ImplItemFn) {
+        self.in_fn_scope(|this| syn::visit::visit_impl_item_fn(this, fn_def));
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
@@ -337,9 +395,7 @@ impl<'ast> Visit<'ast> for RsTsVisitor {
             node,
             &self.app_handle_vars,
             &self.vars,
-            &self.imports,
             &self.file,
-            &self.syn_file,
         ) {
             self.events.push(event);
         }
@@ -347,54 +403,39 @@ impl<'ast> Visit<'ast> for RsTsVisitor {
     }
 
     fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
-        let prev = self.crate_hier.clone();
-        self.crate_hier = format!("{}::{}", self.crate_hier, path.ident);
+        self.use_prefix.push(path.ident.to_string());
         syn::visit::visit_use_path(self, path);
-        self.crate_hier = prev;
+        self.use_prefix.pop();
     }
 
     fn visit_use_name(&mut self, name: &'ast syn::UseName) {
-        let full = format!("{}::{}", self.crate_hier, name.ident);
-        syn::visit::visit_use_name(self, name);
-        self.imports
-            .insert(full.strip_prefix("::").unwrap().to_string());
+        let local = name.ident.to_string();
+        if local != "self" {
+            let full = self.absolute_use_path(&local);
+            self.imports.insert(local, full);
+        }
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        let full = self.absolute_use_path(&rename.ident.to_string());
+        self.imports.insert(rename.rename.to_string(), full);
     }
 
     fn visit_fn_arg(&mut self, node: &'ast FnArg) {
-        if let FnArg::Typed(pat_type) = node
-            && let Some(name) = Self::extract_pat_ident(&pat_type.pat)
-        {
-            if Self::is_app_type(&pat_type.ty) {
-                self.app_handle_vars.insert(name);
-            } else if Self::type_as_path_string(&pat_type.ty).is_some()
-                && let Some(ty) = self.get_type_repr(&pat_type.ty)
-            {
-                self.vars.insert(name, ty);
-            }
+        if let FnArg::Typed(pat_type) = node {
+            self.track_typed_var(&pat_type.pat, &pat_type.ty);
         }
         syn::visit::visit_fn_arg(self, node);
     }
 
     fn visit_local(&mut self, node: &'ast Local) {
         match &node.pat {
-            Pat::Type(PatType { ty, pat, .. }) => {
-                if let Some(name) = Self::extract_pat_ident(pat) {
-                    if Self::is_app_type(ty) {
-                        self.app_handle_vars.insert(name);
-                    } else if Self::type_as_path_string(ty).is_some()
-                        && let Some(ty) = self.get_type_repr(ty)
-                    {
-                        self.vars.insert(name, ty);
-                    }
-                }
-            }
+            Pat::Type(PatType { ty, pat, .. }) => self.track_typed_var(pat, ty),
             Pat::Ident(pat_ident) => {
-                let name = pat_ident.ident.to_string();
-                if let Some(init) = &node.init {
-                    let init_repr = init.expr.to_token_stream().to_string();
-                    if self.app_handle_vars.contains(&init_repr) {
-                        self.app_handle_vars.insert(name);
-                    }
+                if let Some(init) = &node.init
+                    && self.is_app_expr(&init.expr)
+                {
+                    self.app_handle_vars.insert(pat_ident.ident.to_string());
                 }
             }
             _ => {}
@@ -415,26 +456,58 @@ impl<'ast> Visit<'ast> for RsTsVisitor {
     }
 }
 
-pub trait TsType: Any + Debug {
-    fn get_sort_key(&self) -> String;
-    fn as_any(&self) -> &dyn Any;
-    fn to_typescript(&self) -> String;
+/// A type written to the models file
+#[derive(Debug, Clone)]
+pub enum TsItem {
+    Struct(StructDefinition),
+    Enum(EnumDefinition),
 }
 
-pub fn generate_file<F>(file: F, structs: &Vec<Box<dyn TsType>>)
-where
-    F: AsRef<Path>,
-{
-    if fs::exists(&file).unwrap() {
-        fs::remove_file(&file).unwrap();
+impl TsItem {
+    pub fn name(&self) -> &str {
+        match self {
+            TsItem::Struct(s) => &s.name,
+            TsItem::Enum(e) => &e.name,
+        }
     }
 
+    pub fn location(&self) -> &str {
+        match self {
+            TsItem::Struct(s) => &s.location,
+            TsItem::Enum(e) => &e.location,
+        }
+    }
+
+    pub fn to_typescript(&self) -> String {
+        match self {
+            TsItem::Struct(s) => s.to_typescript(),
+            TsItem::Enum(e) => e.to_typescript(),
+        }
+    }
+}
+
+pub fn models_content(items: &[TsItem]) -> String {
     let mut content = String::new();
     content.push_str("//Auto generated file, do not edit manually\n\n");
-    for struct_d in structs {
-        content.push_str(&struct_d.to_typescript());
+    for item in items {
+        content.push_str(&item.to_typescript());
         content.push_str("\n\n");
     }
+    content
+}
 
-    fs::write(&file, content).unwrap();
+/// Writes `content` unless the file already holds it, so an unchanged file keeps its timestamp.
+/// Returns whether it was written.
+pub fn write_if_changed(file: &Path, content: &str) -> bool {
+    if fs::read_to_string(file).is_ok_and(|current| current == content) {
+        return false;
+    }
+    fs::write(file, content)
+        .unwrap_or_else(|e| panic!("Failed to write '{}': {e}", file.display()));
+    true
+}
+
+/// Line of a node, for error messages
+pub fn line_of(node: &impl Spanned) -> usize {
+    node.span().start().line
 }

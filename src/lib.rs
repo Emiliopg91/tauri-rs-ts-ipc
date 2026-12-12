@@ -5,191 +5,288 @@ pub mod events;
 pub mod structs;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
-    process::exit,
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 
 use syn::visit::Visit;
 
 use crate::{
     commands::CommandDefinition,
-    commons::{RsTsVisitor, TsType},
-    enums::EnumDefinition,
+    commons::{RsTsVisitor, TsItem, TypeRepr, models_content, qualify, standard_type_assoc},
     events::EventDefinition,
-    structs::StructDefinition,
 };
 
+/// Generates the bindings of the crate being built into `<project>/src/utils/backend`
 pub fn build() {
-    let src_tauri_path_buf = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let src_tauri_path = src_tauri_path_buf.as_path().join("src");
-    let project_dir = src_tauri_path_buf.as_path().parent().unwrap().to_path_buf();
+    let src_tauri_path =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
+    let project_dir = src_tauri_path
+        .parent()
+        .expect("the crate must live in a subfolder of the project");
     let backend_dir = project_dir.join("src").join("utils").join("backend");
-    let models_path = PathBuf::from(backend_dir.join("models.ts").display().to_string());
-    let client_path = PathBuf::from(backend_dir.join("client.ts").display().to_string());
-    let listener_path = PathBuf::from(backend_dir.join("listener.ts").display().to_string());
 
     inner_build(
-        &project_dir,
+        project_dir,
         &backend_dir,
-        &src_tauri_path,
-        &models_path,
-        &client_path,
-        &listener_path,
+        &src_tauri_path.join("src"),
+        &backend_dir.join("models.ts"),
+        &backend_dir.join("client.ts"),
+        &backend_dir.join("listener.ts"),
     );
 }
 
+/// Generates the models, client and listener files from the Rust sources under `src_tauri_path`.
+/// A file is only written when its content changes.
+///
+/// # Panics
+/// On a source file that can't be read or parsed, an event whose payload type can't be known,
+/// two different types with the same name used by the frontend, or an output that can't be written.
 pub fn inner_build(
     project_dir: &Path,
-    backend_dir: &PathBuf,
-    src_tauri_path: &PathBuf,
-    models_path: &PathBuf,
-    client_path: &PathBuf,
-    listener_path: &PathBuf,
+    backend_dir: &Path,
+    src_tauri_path: &Path,
+    models_path: &Path,
+    client_path: &Path,
+    listener_path: &Path,
 ) {
     println!("------------- Rust <-> Typescript Generator -------------");
     let t0 = Instant::now();
     println!("  Gathering source codes files...");
     let mut files = Vec::new();
-    let latest = find_rs_files(src_tauri_path, &mut files).unwrap();
+    find_rs_files(src_tauri_path, &mut files);
     println!("    Found {} files", files.len());
-    let mut outdated = true;
 
-    if let Ok(exists) = fs::exists(client_path)
-        && exists
-        && let Ok(metadata) = fs::metadata(client_path)
-        && let Ok(modified) = metadata.modified()
-        && modified >= latest
-    {
-        outdated = false;
-    }
+    let Generated {
+        commands,
+        events,
+        items,
+        client_names,
+        listener_names,
+    } = inspect_code(src_tauri_path, &files);
 
-    if !outdated {
-        println!("  Up to date, nothing to do")
-    } else {
-        let mut commands = Vec::new();
-        let mut events = Vec::new();
-        let mut used_structs = Vec::new();
-        let mut used_enums = Vec::new();
-
-        inspect_code(
-            src_tauri_path,
-            files,
-            &mut commands,
-            &mut events,
-            &mut used_structs,
-            &mut used_enums,
-        );
-
-        generate_files(
-            project_dir,
-            backend_dir,
-            models_path,
+    fs::create_dir_all(backend_dir)
+        .unwrap_or_else(|e| panic!("Failed to create '{}': {e}", backend_dir.display()));
+    let outputs = [
+        ("models", models_path, models_content(&items)),
+        (
+            "client",
             client_path,
+            CommandDefinition::file_content(&commands, &client_names),
+        ),
+        (
+            "listener",
             listener_path,
-            &mut commands,
-            &mut events,
-            &mut used_structs,
-            &mut used_enums,
-        );
+            EventDefinition::file_content(&events, &listener_names),
+        ),
+    ];
+    for (kind, path, content) in outputs {
+        let shown = path.strip_prefix(project_dir).unwrap_or(path).display();
+        if commons::write_if_changed(path, &content) {
+            println!("  Generated {kind} file in '{shown}'");
+        } else {
+            println!("  The {kind} file in '{shown}' is up to date");
+        }
     }
 
-    println!("  Finished after {:.3} seconds", t0.elapsed().as_secs_f64(),);
+    println!("  Finished after {:.3} seconds", t0.elapsed().as_secs_f64());
     println!("---------------------------------------------------------");
 }
 
-fn find_rs_files<T>(
-    path: T,
-    out: &mut Vec<(PathBuf, syn::File)>,
-) -> Result<SystemTime, std::io::Error>
-where
-    T: AsRef<Path>,
-{
-    let mut latest = SystemTime::UNIX_EPOCH;
-    for entry in fs::read_dir(path.as_ref())?.flatten() {
-        let entry = entry.path();
-        if entry.is_file() {
-            if entry.extension().unwrap() == "rs" {
-                let modified = fs::metadata(&entry)?.modified()?;
-                if modified > latest {
-                    latest = modified;
+/// Every `.rs` file under `path`, parsed, in a stable order
+fn find_rs_files(path: &Path, out: &mut Vec<(PathBuf, syn::File)>) {
+    let mut entries = fs::read_dir(path)
+        .unwrap_or_else(|e| panic!("Failed to read the folder '{}': {e}", path.display()))
+        .map(|entry| {
+            entry
+                .map(|e| e.path())
+                .unwrap_or_else(|e| panic!("Failed to read the folder '{}': {e}", path.display()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+
+    for entry in entries {
+        if entry.is_dir() {
+            find_rs_files(&entry, out);
+        } else if entry.extension().is_some_and(|ext| ext == "rs") {
+            let content = fs::read_to_string(&entry)
+                .unwrap_or_else(|e| panic!("Failed to read '{}': {e}", entry.display()));
+            let syn_file = syn::parse_file(&content).unwrap_or_else(|e| {
+                let start = e.span().start();
+                panic!(
+                    "Failed to parse '{}:{}:{}': {e}",
+                    entry.display(),
+                    start.line,
+                    start.column + 1
+                )
+            });
+            out.push((entry, syn_file));
+        }
+    }
+}
+
+struct Generated {
+    commands: Vec<CommandDefinition>,
+    events: Vec<EventDefinition>,
+    /// Types the frontend uses, sorted by name
+    items: Vec<TsItem>,
+    /// Names of the types the client and the listener import from the models
+    client_names: Vec<String>,
+    listener_names: Vec<String>,
+}
+
+/// Full paths of the non primitive types in `types`, as seen from a file
+fn deps<'a>(types: impl IntoIterator<Item = &'a TypeRepr>, visitor: &RsTsVisitor) -> Vec<String> {
+    let mut deps = types
+        .into_iter()
+        .flat_map(TypeRepr::inner_leaf_types)
+        .filter(|leaf| standard_type_assoc(leaf).is_none())
+        .map(|leaf| qualify(&visitor.imports, &visitor.module, &leaf))
+        .collect::<Vec<_>>();
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
+/// Index of the type a full path refers to: the one declared there or else, for a path in the
+/// crate (a re-export, a glob import), the only type with that name
+fn resolve_type(
+    path: &str,
+    items: &[TsItem],
+    by_full_name: &HashMap<String, usize>,
+) -> Option<usize> {
+    if let Some(&idx) = by_full_name.get(path) {
+        return Some(idx);
+    }
+    if !path.starts_with("crate::") {
+        return None;
+    }
+    let name = path.rsplit("::").next()?;
+    let mut candidates = items.iter().enumerate().filter(|(_, i)| i.name() == name);
+    match (candidates.next(), candidates.next()) {
+        (Some((idx, _)), None) => Some(idx),
+        _ => None,
+    }
+}
+
+fn inspect_code(src_tauri_path: &Path, files: &[(PathBuf, syn::File)]) -> Generated {
+    let mut commands = Vec::new();
+    let mut events = Vec::new();
+    let mut items = Vec::new();
+
+    println!("  Inspecting source code...");
+    for (path, syn_file) in files {
+        let mut visitor = RsTsVisitor::new(path, src_tauri_path);
+        visitor.visit_file(syn_file);
+
+        for mut cmd in std::mem::take(&mut visitor.commands) {
+            cmd.deps = deps(cmd.types(), &visitor);
+            cmd.params
+                .iter_mut()
+                .map(|(_, ty)| ty)
+                .chain(&mut cmd.ret_type)
+                .for_each(|ty| ty.unalias(&visitor.imports));
+            commands.push(cmd);
+        }
+        for mut event in std::mem::take(&mut visitor.events) {
+            event.deps = deps([&event.ty], &visitor);
+            event.ty.unalias(&visitor.imports);
+            events.push(event);
+        }
+        for mut struct_d in std::mem::take(&mut visitor.structs) {
+            struct_d.deps = deps(struct_d.fields.iter().map(|(_, ty)| ty), &visitor);
+            struct_d
+                .fields
+                .iter_mut()
+                .for_each(|(_, ty)| ty.unalias(&visitor.imports));
+            items.push(TsItem::Struct(struct_d));
+        }
+        items.extend(visitor.enums.drain(..).map(TsItem::Enum));
+    }
+
+    let by_full_name = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let full_name = match item {
+                TsItem::Struct(s) => s.full_name(),
+                TsItem::Enum(e) => e.full_name(),
+            };
+            (full_name, idx)
+        })
+        .collect::<HashMap<_, _>>();
+    let resolve_all = |paths: &[String]| -> Vec<usize> {
+        paths
+            .iter()
+            .filter_map(|p| resolve_type(p, &items, &by_full_name))
+            .collect()
+    };
+
+    let client_used = commands
+        .iter()
+        .flat_map(|c| resolve_all(&c.deps))
+        .collect::<BTreeSet<_>>();
+    let listener_used = events
+        .iter()
+        .flat_map(|e| resolve_all(&e.deps))
+        .collect::<BTreeSet<_>>();
+    let names_of = |used: &BTreeSet<usize>| {
+        let mut names = used
+            .iter()
+            .map(|&i| items[i].name().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let client_names = names_of(&client_used);
+    let listener_names = names_of(&listener_used);
+
+    // Transitive closure: the types used by the types the commands and events use
+    let mut used = client_used
+        .union(&listener_used)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut pending = used.iter().copied().collect::<Vec<_>>();
+    while let Some(idx) = pending.pop() {
+        if let TsItem::Struct(s) = &items[idx] {
+            for dep in resolve_all(&s.deps) {
+                if used.insert(dep) {
+                    pending.push(dep);
                 }
-                match fs::read_to_string(&entry) {
-                    Ok(content) => match syn::parse_file(&content) {
-                        Ok(syn_file) => {
-                            out.push((entry, syn_file));
-                        }
-                        Err(_) => exit(0),
-                    },
-                    Err(_) => exit(0),
-                }
-            }
-        } else if entry.is_dir() {
-            let dir_latest = find_rs_files(entry, out)?;
-            if dir_latest > latest {
-                latest = dir_latest;
             }
         }
     }
 
-    Ok(latest)
-}
-
-fn generate_files(
-    project_dir: &Path,
-    backend_dir: &PathBuf,
-    models_path: &PathBuf,
-    client_path: &PathBuf,
-    listener_path: &PathBuf,
-    commands: &mut Vec<CommandDefinition>,
-    events: &mut Vec<EventDefinition>,
-    used_structs: &mut Vec<StructDefinition>,
-    used_enums: &mut Vec<EnumDefinition>,
-) {
-    if !fs::exists(backend_dir).unwrap() {
-        fs::create_dir_all(backend_dir).unwrap();
+    for msg in commands
+        .iter()
+        .flat_map(|c| &c.unsupported)
+        .chain(used.iter().flat_map(|&i| match &items[i] {
+            TsItem::Struct(s) => s.unsupported.as_slice(),
+            TsItem::Enum(_) => &[],
+        }))
+    {
+        eprintln!("    WARNING: {msg}, left out");
     }
 
-    println!(
-        "  Generating models file in '{}'",
-        &models_path
-            .display()
-            .to_string()
-            .replace(&project_dir.display().to_string(), "")[1..]
-    );
-    let mut all_types: Vec<Box<dyn TsType>> = Vec::new();
-
-    used_structs
+    let mut used_items = used
         .into_iter()
-        .for_each(|e| all_types.push(Box::new(e.clone())));
-    used_enums
-        .into_iter()
-        .for_each(|e| all_types.push(Box::new(e.clone())));
+        .map(|i| items[i].clone())
+        .collect::<Vec<_>>();
+    used_items.sort_by(|a, b| a.name().cmp(b.name()).then(a.location().cmp(b.location())));
+    if let Some(pair) = used_items.windows(2).find(|w| w[0].name() == w[1].name()) {
+        panic!(
+            "Two types named '{}' reach the frontend, from '{}' and '{}': rename one of them",
+            pair[0].name(),
+            pair[0].location(),
+            pair[1].location()
+        );
+    }
 
-    all_types.sort_by_key(|e| e.get_sort_key());
-
-    commons::generate_file(models_path, &all_types);
-
-    println!(
-        "  Generating client file in '{}'",
-        &client_path
-            .display()
-            .to_string()
-            .replace(&project_dir.display().to_string(), "")[1..]
-    );
-    commands.sort_by_key(|e| e.name.clone());
-    CommandDefinition::generate_file(client_path, commands);
-
-    println!(
-        "  Generating listener file in '{}'",
-        &listener_path
-            .display()
-            .to_string()
-            .replace(&project_dir.display().to_string(), "")[1..]
-    );
-    events.sort_by_key(|e| e.name.clone());
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    events.sort_by(|a, b| a.name.cmp(&b.name));
     // An event emitted from several places must yield a single listener, with a single payload type
     events.dedup_by(|dup, kept| {
         if dup.name != kept.name {
@@ -197,124 +294,32 @@ fn generate_files(
         }
         if dup.ty.to_typescript() != kept.ty.to_typescript() {
             panic!(
-                "Event '{}' is emitted with different payloads: '{}' in {} and '{}' in {}",
+                "Event '{}' is emitted with different payloads: '{}' at {}:{} and '{}' at {}:{}",
                 kept.name,
                 kept.ty.to_typescript(),
                 kept.file.display(),
+                kept.line,
                 dup.ty.to_typescript(),
-                dup.file.display()
+                dup.file.display(),
+                dup.line
             );
         }
         true
     });
-    EventDefinition::generate_file(listener_path, events);
-}
-
-fn inspect_code(
-    src_tauri_path: &PathBuf,
-    files: Vec<(PathBuf, syn::File)>,
-    commands: &mut Vec<CommandDefinition>,
-    events: &mut Vec<EventDefinition>,
-    used_structs: &mut Vec<StructDefinition>,
-    used_enums: &mut Vec<EnumDefinition>,
-) {
-    let mut structs = HashSet::new();
-    let mut enums = HashSet::new();
-    let mut inner_used_types = HashSet::new();
-
-    println!("  Inspecting source code...");
-    for file in &files {
-        let mut finder = RsTsVisitor::new(file, src_tauri_path);
-        finder.visit_file(&file.1);
-
-        for cmd in &finder.commands {
-            cmd.get_inner_leafs()
-                .iter()
-                .filter(|s| s.starts_with("crate::"))
-                .for_each(|s| {
-                    inner_used_types.insert(s.clone());
-                });
-            commands.push(cmd.clone());
-        }
-
-        for event in &finder.events {
-            event
-                .get_inner_leafs()
-                .iter()
-                .filter(|s| s.starts_with("crate::"))
-                .for_each(|s| {
-                    inner_used_types.insert(s.clone());
-                });
-            events.push(event.clone());
-        }
-
-        for enum_d in &finder.enums {
-            enums.insert(enum_d.clone());
-        }
-
-        for struct_d in &finder.structs {
-            structs.insert(struct_d.clone());
-        }
-    }
-
-    // Cierre transitivo: partiendo de los tipos usados por commands/events,
-    // vamos añadiendo los tipos que ESOS tipos usan a su vez, hasta que no
-    // se añada nada nuevo (fixed point).
-    loop {
-        let mut newly_added = Vec::new();
-
-        for type_name in inner_used_types.iter() {
-            if let Some(struct_d) = structs
-                .iter()
-                .find(|s| s.get_full_qualified_name() == *type_name)
-            {
-                for leaf in struct_d
-                    .get_inner_leafs()
-                    .iter()
-                    .filter(|s| s.starts_with("crate::"))
-                {
-                    if !inner_used_types.contains(leaf) {
-                        newly_added.push(leaf.clone());
-                    }
-                }
-            }
-        }
-
-        if newly_added.is_empty() {
-            break;
-        }
-
-        for t in newly_added {
-            inner_used_types.insert(t);
-        }
-    }
-
-    inner_used_types
-        .iter()
-        .filter_map(|f| {
-            structs
-                .iter()
-                .find(|s| s.get_full_qualified_name() == *f)
-                .cloned()
-        })
-        .for_each(|e| used_structs.push(e));
-
-    inner_used_types
-        .iter()
-        .filter_map(|f| {
-            enums
-                .iter()
-                .find(|e| e.get_full_qualified_name() == *f)
-                .cloned()
-        })
-        .for_each(|e| used_enums.push(e));
 
     println!("    Found:");
     println!(
-        "      {} commands, {} events, {} enums and {} structs",
+        "      {} commands, {} events and {} types",
         commands.len(),
         events.len(),
-        used_enums.len(),
-        used_structs.len()
+        used_items.len(),
     );
+
+    Generated {
+        commands,
+        events,
+        items: used_items,
+        client_names,
+        listener_names,
+    }
 }

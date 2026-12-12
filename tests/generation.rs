@@ -1,0 +1,309 @@
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use tauri_rs_ts_ipc::inner_build;
+
+/// A throwaway project with the given files under `src-tauri/src`
+struct Project {
+    root: PathBuf,
+}
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tauri-rs-ts-ipc-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for (path, content) in files {
+            let path = root.join("src-tauri/src").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        Project { root }
+    }
+
+    fn out(&self, name: &str) -> PathBuf {
+        self.root.join("out").join(name)
+    }
+
+    fn build(&self) {
+        inner_build(
+            &self.root,
+            &self.root.join("out"),
+            &self.root.join("src-tauri/src"),
+            &self.out("models.ts"),
+            &self.out("client.ts"),
+            &self.out("listener.ts"),
+        );
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.out(name)).unwrap()
+    }
+
+    /// The panic message of a build expected to fail
+    fn build_error(&self) -> String {
+        let err = catch_unwind(AssertUnwindSafe(|| self.build())).expect_err("the build must fail");
+        err.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn sets_are_arrays_and_nested_options_a_single_null() {
+    let project = Project::new(&[(
+        "lib.rs",
+        "
+        pub struct Dto { pub ids: HashSet<u16>, pub sorted: BTreeSet<String>, pub maybe: Option<Option<u8>> }
+        #[tauri::command]
+        pub fn get() -> Dto { todo!() }
+        ",
+    )]);
+    project.build();
+
+    let models = project.read("models.ts");
+    assert!(models.contains("  ids: number[];"), "{models}");
+    assert!(models.contains("  sorted: string[];"), "{models}");
+    assert!(models.contains("  maybe: number | null;"), "{models}");
+}
+
+#[test]
+fn locations_have_no_line_numbers() {
+    let project = Project::new(&[(
+        "logic/commands.rs",
+        "
+        pub struct Dto { pub id: u16 }
+        #[tauri::command]
+        pub fn get() -> Dto { todo!() }
+        ",
+    )]);
+    project.build();
+
+    assert!(
+        project
+            .read("models.ts")
+            .contains("// From src-tauri/src/logic/commands.rs\n")
+    );
+    assert!(
+        project
+            .read("client.ts")
+            .contains("// From src-tauri/src/logic/commands.rs\n")
+    );
+}
+
+#[test]
+fn emit_to_takes_the_payload_from_its_third_argument() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        pub struct Dto { pub id: u16 }
+        fn notify(app: &AppHandle) {
+            let payload: Dto = todo!();
+            app.emit_to("main", "updated", payload);
+        }
+        "#,
+    )]);
+    project.build();
+
+    let listener = project.read("listener.ts");
+    assert!(
+        listener.contains("onUpdated(callback: (payload: Dto) => void)"),
+        "{listener}"
+    );
+    assert!(project.read("models.ts").contains("export interface Dto"));
+}
+
+#[test]
+fn the_variables_of_a_function_dont_leak_into_another() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        pub struct Dto { pub id: u16 }
+        fn first(app: AppHandle) {
+            let payload: Dto = todo!();
+            app.emit("first", payload);
+        }
+        fn second(app: AppHandle) {
+            let payload = 3;
+            app.emit("second", payload);
+        }
+        "#,
+    )]);
+
+    let err = project.build_error();
+    assert!(err.contains("lib.rs:9"), "{err}");
+    assert!(err.contains("`let payload: T = ...;`"), "{err}");
+}
+
+#[test]
+fn app_handles_are_found_by_their_exact_type_and_through_clones() {
+    let project = Project::new(&[(
+        "lib.rs",
+        r#"
+        fn ignored(settings: &AppSettings) {
+            settings.emit("ignored", ());
+        }
+        fn cloned(handle: &AppHandle<R>) {
+            let app = handle.clone();
+            app.emit("cloned", ());
+        }
+        "#,
+    )]);
+    project.build();
+
+    let listener = project.read("listener.ts");
+    assert!(listener.contains("onCloned("), "{listener}");
+    assert!(!listener.contains("onIgnored("), "{listener}");
+}
+
+#[test]
+fn imports_resolve_by_their_whole_name_aliases_and_relative_paths() {
+    let project = Project::new(&[
+        (
+            "dto/mod.rs",
+            "pub struct Activity { pub id: u16 }\npub struct StrengthActivity { pub sets: u16 }",
+        ),
+        (
+            "dto/other.rs",
+            "pub struct Activity { pub other: u16 }\npub struct Renamed { pub id: u16 }",
+        ),
+        (
+            "logic/commands.rs",
+            "
+            use crate::dto::{StrengthActivity, Activity};
+            use crate::dto::other::Renamed as Alias;
+            use super::dto::other;
+            #[tauri::command]
+            pub fn get(alias: Alias) -> Activity { todo!() }
+            #[tauri::command]
+            pub fn strength() -> StrengthActivity { todo!() }
+            ",
+        ),
+    ]);
+    project.build();
+
+    let models = project.read("models.ts");
+    assert!(
+        models.contains("export interface Activity {\n  id: number;\n}"),
+        "{models}"
+    );
+    assert!(!models.contains("other: number"), "{models}");
+    assert!(models.contains("export interface Renamed"), "{models}");
+    let client = project.read("client.ts");
+    assert!(
+        client.contains("get(alias: Renamed): Promise<Activity>"),
+        "{client}"
+    );
+    assert!(
+        client.contains("import { Activity, Renamed, StrengthActivity }"),
+        "{client}"
+    );
+}
+
+#[test]
+fn types_reached_through_other_types_are_generated() {
+    let project = Project::new(&[
+        (
+            "dto/inner.rs",
+            "pub struct Inner { pub id: u16 }\npub enum Kind { A, B }",
+        ),
+        (
+            "dto/mod.rs",
+            "mod inner;\npub use inner::*;\npub struct Outer { pub inner: Vec<Inner>, pub kind: Kind }",
+        ),
+        (
+            "lib.rs",
+            "use crate::dto::Outer;\n#[tauri::command]\npub fn get() -> Outer { todo!() }",
+        ),
+    ]);
+    project.build();
+
+    let models = project.read("models.ts");
+    for item in ["interface Inner", "enum Kind", "interface Outer"] {
+        assert!(models.contains(item), "{item} missing in {models}");
+    }
+}
+
+#[test]
+fn unsupported_fields_are_left_out() {
+    let project = Project::new(&[(
+        "lib.rs",
+        "
+        pub struct Dto { pub id: u16, pub shared: Arc<String>, pub list: Vec<Box<u8>>, marker: PhantomData<u8> }
+        #[tauri::command]
+        pub fn get() -> Dto { todo!() }
+        ",
+    )]);
+    project.build();
+
+    assert!(
+        project
+            .read("models.ts")
+            .contains("export interface Dto {\n  id: number;\n}")
+    );
+}
+
+#[test]
+fn two_types_with_the_same_name_reaching_the_frontend_fail() {
+    let project = Project::new(&[
+        ("a.rs", "pub struct Dto { pub a: u16 }"),
+        ("b.rs", "pub struct Dto { pub b: u16 }"),
+        (
+            "first.rs",
+            "use crate::a::Dto;\n#[tauri::command]\npub fn first() -> Dto { todo!() }",
+        ),
+        (
+            "second.rs",
+            "use crate::b::Dto;\n#[tauri::command]\npub fn second(dto: Dto) {}",
+        ),
+    ]);
+
+    let err = project.build_error();
+    assert!(err.contains("Two types named 'Dto'"), "{err}");
+    assert!(
+        err.contains("src-tauri/src/a.rs") && err.contains("src-tauri/src/b.rs"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_unparsable_file_fails_with_its_location() {
+    let project = Project::new(&[("lib.rs", "pub fn ok() {}"), ("broken.rs", "pub fn (")]);
+
+    let err = project.build_error();
+    assert!(err.contains("broken.rs:1:"), "{err}");
+}
+
+#[test]
+fn unchanged_files_are_not_written_again() {
+    let project = Project::new(&[(
+        "lib.rs",
+        "pub struct Dto { pub id: u16 }\n#[tauri::command]\npub fn get() -> Dto { todo!() }",
+    )]);
+    project.build();
+    let modified = |name| fs::metadata(project.out(name)).unwrap().modified().unwrap();
+    let before = ["models.ts", "client.ts", "listener.ts"].map(modified);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    project.build();
+
+    assert_eq!(
+        before,
+        ["models.ts", "client.ts", "listener.ts"].map(modified)
+    );
+}
