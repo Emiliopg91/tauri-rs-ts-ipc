@@ -1,0 +1,14 @@
+[package]
+name = "tauri-rs-ts-ipc-macros"
+description = "Procedural macros of tauri-rs-ts-ipc"
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1"
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit-mut"] }

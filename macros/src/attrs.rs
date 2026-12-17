@@ -2,7 +2,8 @@
 
 use syn::{Attribute, LitStr, meta::ParseNestedMeta};
 
-/// Which way a type crosses the IPC boundary
+/// Which way a type crosses the IPC boundary. The macros compute what depends on it for the three,
+/// and the generator picks the one of each type once it knows how the frontend uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     /// Only sent by the frontend: deserialized
@@ -13,21 +14,8 @@ pub enum Direction {
 }
 
 impl Direction {
-    pub fn from_uses(input: bool, output: bool) -> Self {
-        match (input, output) {
-            (true, false) => Direction::In,
-            (false, true) => Direction::Out,
-            _ => Direction::Both,
-        }
-    }
-
-    pub fn reads(self) -> bool {
-        self != Direction::In
-    }
-
-    pub fn writes(self) -> bool {
-        self != Direction::Out
-    }
+    /// In the order the generated `ByDir` values take them
+    pub const ALL: [Direction; 3] = [Direction::In, Direction::Out, Direction::Both];
 }
 
 /// A `rename_all` rule
@@ -44,7 +32,7 @@ pub enum RenameRule {
 }
 
 impl RenameRule {
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "lowercase" => RenameRule::Lower,
             "UPPERCASE" => RenameRule::Upper,
@@ -309,32 +297,6 @@ pub fn json_name(
     })
 }
 
-/// The `rename_all` of `#[tauri::command(rename_all = "...")]`: the case of the argument names
-/// the frontend sends, camelCase by default
-pub fn command_rename_rule(attrs: &[Attribute]) -> RenameRule {
-    let mut rule = RenameRule::Camel;
-    for attr in attrs {
-        let path = attr.path();
-        if path.segments.len() == 2
-            && path.segments[0].ident == "tauri"
-            && path.segments[1].ident == "command"
-            && matches!(attr.meta, syn::Meta::List(_))
-        {
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("rename_all") {
-                    if let Some(r) = RenameRule::parse(&meta.value()?.parse::<LitStr>()?.value()) {
-                        rule = r;
-                    }
-                } else {
-                    skip_value(&meta)?;
-                }
-                Ok(())
-            });
-        }
-    }
-    rule
-}
-
 fn for_each_serde_meta(attrs: &[Attribute], mut f: impl FnMut(ParseNestedMeta) -> syn::Result<()>) {
     for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
         // An attribute serde itself would reject is left to the compiler to report
@@ -384,18 +346,4 @@ fn parse_pair<T>(
         })?;
     }
     Ok(pair)
-}
-
-/// A property name as TypeScript accepts it: quoted unless it's an identifier
-pub fn ts_key(name: &str) -> String {
-    let mut chars = name.chars();
-    let is_ident = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    if is_ident {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-    }
 }
